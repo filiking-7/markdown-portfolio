@@ -14,7 +14,7 @@ def calc_cot_index(net: pd.Series, lookback_weeks: int = 52) -> pd.Series:
     100 = highest net long in lookback, 0 = most net short.
     """
     def rolling_normalize(x):
-        if len(x) < 2:
+        if len(x) < 1:
             return np.nan
         min_val = x.min()
         max_val = x.max()
@@ -32,11 +32,11 @@ def calc_cot_index(net: pd.Series, lookback_weeks: int = 52) -> pd.Series:
 
 def classify_position(cot_index: float) -> str:
     """Classify COT position based on index value."""
-    if cot_index > 90:
+    if cot_index >= 90:
         return "Extreme Long"
     elif cot_index > 60:
         return "Long"
-    elif cot_index < 10:
+    elif cot_index <= 10:
         return "Extreme Short"
     elif cot_index < 40:
         return "Short"

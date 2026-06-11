@@ -206,6 +206,49 @@ def get_seasonality_range(
     return result
 
 
+@app.get("/api/cot/overview")
+def get_cot_overview(lookback_weeks: int = Query(52)):
+    from etl.fetch_cot import get_cot_for_currency
+    from core.cot_metrics import calc_net_position, calc_cot_index, classify_position, calc_weekly_delta
+
+    overview = []
+    for currency in CURRENCIES:
+        df = get_cot_for_currency(currency, limit=lookback_weeks + 10)
+        if df.empty:
+            overview.append({
+                "currency": currency,
+                "current_index": None,
+                "classification": "No Data",
+                "net_position": None,
+                "weekly_delta": None,
+                "last_date": None,
+            })
+            continue
+
+        longs = pd.to_numeric(df["noncomm_long"], errors="coerce").fillna(0)
+        shorts = pd.to_numeric(df["noncomm_short"], errors="coerce").fillna(0)
+        net = calc_net_position(longs, shorts)
+        cot_idx = calc_cot_index(net, lookback_weeks=lookback_weeks)
+        delta = calc_weekly_delta(net)
+
+        current_idx = float(cot_idx.iloc[-1]) if not cot_idx.empty else None
+        classification = classify_position(current_idx) if current_idx is not None else "No Data"
+
+        overview.append({
+            "currency": currency,
+            "current_index": round(current_idx, 2) if current_idx is not None else None,
+            "classification": classification,
+            "net_position": int(net.iloc[-1]) if not net.empty else None,
+            "weekly_delta": int(delta.iloc[-1]) if not delta.empty and not pd.isna(delta.iloc[-1]) else None,
+            "last_date": df["report_date"].max() if not df.empty else None,
+        })
+
+    return {
+        "overview": overview,
+        "data_updated_at": max((o["last_date"] for o in overview if o["last_date"]), default=None),
+    }
+
+
 @app.get("/api/cot/{currency}")
 def get_cot_currency(currency: str, lookback_weeks: int = Query(52)):
     from etl.fetch_cot import get_cot_for_currency
@@ -260,49 +303,6 @@ def get_cot_currency(currency: str, lookback_weeks: int = Query(52)):
         "current_index": current_idx,
         "current_classification": classification,
         "data_updated_at": df["report_date"].max() if not df.empty else None,
-    }
-
-
-@app.get("/api/cot/overview")
-def get_cot_overview(lookback_weeks: int = Query(52)):
-    from etl.fetch_cot import get_cot_for_currency
-    from core.cot_metrics import calc_net_position, calc_cot_index, classify_position, calc_weekly_delta
-
-    overview = []
-    for currency in CURRENCIES:
-        df = get_cot_for_currency(currency, limit=lookback_weeks + 10)
-        if df.empty:
-            overview.append({
-                "currency": currency,
-                "current_index": None,
-                "classification": "No Data",
-                "net_position": None,
-                "weekly_delta": None,
-                "last_date": None,
-            })
-            continue
-
-        longs = pd.to_numeric(df["noncomm_long"], errors="coerce").fillna(0)
-        shorts = pd.to_numeric(df["noncomm_short"], errors="coerce").fillna(0)
-        net = calc_net_position(longs, shorts)
-        cot_idx = calc_cot_index(net, lookback_weeks=lookback_weeks)
-        delta = calc_weekly_delta(net)
-
-        current_idx = float(cot_idx.iloc[-1]) if not cot_idx.empty else None
-        classification = classify_position(current_idx) if current_idx is not None else "No Data"
-
-        overview.append({
-            "currency": currency,
-            "current_index": round(current_idx, 2) if current_idx is not None else None,
-            "classification": classification,
-            "net_position": int(net.iloc[-1]) if not net.empty else None,
-            "weekly_delta": int(delta.iloc[-1]) if not delta.empty and not pd.isna(delta.iloc[-1]) else None,
-            "last_date": df["report_date"].max() if not df.empty else None,
-        })
-
-    return {
-        "overview": overview,
-        "data_updated_at": max((o["last_date"] for o in overview if o["last_date"]), default=None),
     }
 
 

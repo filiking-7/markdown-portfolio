@@ -74,11 +74,15 @@ def fetch_all_pairs():
             df = df.rename(columns=col_map)
             df = df[["pair", "date", "open", "high", "low", "close", "volume"]].dropna(subset=["close"])
 
-            df.to_sql("prices", conn, if_exists="append", index=False, method="multi")
-            conn.execute(
-                "DELETE FROM prices WHERE pair = ? AND date NOT IN (SELECT date FROM prices WHERE pair = ? ORDER BY date DESC)",
-                (pair, pair),
-            )
+            # Insert in chunks to avoid SQLite "too many SQL variables"
+            chunk_size = 200
+            for i in range(0, len(df), chunk_size):
+                chunk = df.iloc[i:i + chunk_size]
+                conn.executemany(
+                    "INSERT OR REPLACE INTO prices (pair, date, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    chunk[["pair", "date", "open", "high", "low", "close", "volume"]].values.tolist(),
+                )
+            conn.commit()
             logger.info(f"Fetched {len(df)} rows for {pair}")
             success_count += 1
         except Exception as e:

@@ -1,22 +1,13 @@
-"""Fetch forex price data via yfinance and store in SQLite."""
-
+"""Fetch forex price data from yfinance and store in SQLite."""
 import sqlite3
-import os
 import logging
 from pathlib import Path
-from datetime import datetime, timezone
-
+from datetime import datetime, timedelta
 import pandas as pd
-
-try:
-    import yfinance as yf
-    YFINANCE_AVAILABLE = True
-except ImportError:
-    YFINANCE_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = os.environ.get("DB_PATH", str(Path(__file__).parent.parent / "forex.db"))
+DB_PATH = Path(__file__).parent.parent / "forex.db"
 
 PAIRS = [
     "EURUSD", "EURGBP", "EURCHF", "EURJPY", "EURCAD", "EURNZD", "EURAUD",
@@ -28,14 +19,9 @@ PAIRS = [
 ]
 
 
-def get_db_connection() -> sqlite3.Connection:
+def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL")
-    return conn
-
-
-def init_db():
-    conn = get_db_connection()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS prices (
             pair TEXT,
@@ -48,97 +34,79 @@ def init_db():
             PRIMARY KEY (pair, date)
         )
     """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS etl_log (
-            module TEXT PRIMARY KEY,
-            last_updated TEXT
-        )
-    """)
     conn.commit()
     conn.close()
-
-
-def _upsert_df(conn: sqlite3.Connection, pair: str, df: pd.DataFrame):
-    """Upsert a DataFrame of OHLCV data into the prices table."""
-    if df.empty:
-        return 0
-
-    rows = []
-    for date, row in df.iterrows():
-        date_str = str(date)[:10]
-        rows.append((
-            pair, date_str,
-            float(row.get("Open", row.get("open", 0)) or 0),
-            float(row.get("High", row.get("high", 0)) or 0),
-            float(row.get("Low", row.get("low", 0)) or 0),
-            float(row.get("Close", row.get("close", 0)) or 0),
-            float(row.get("Volume", row.get("volume", 0)) or 0),
-        ))
-
-    conn.executemany(
-        "INSERT OR REPLACE INTO prices(pair, date, open, high, low, close, volume) VALUES(?,?,?,?,?,?,?)",
-        rows,
-    )
-    conn.commit()
-    return len(rows)
-
-
-def fetch_pair(pair: str) -> int:
-    """Fetch max history for a single pair. Returns number of rows inserted."""
-    if not YFINANCE_AVAILABLE:
-        logger.warning("yfinance not available")
-        return 0
-
-    ticker = pair + "=X"
-    try:
-        ticker_obj = yf.Ticker(ticker)
-        df = ticker_obj.history(period="max")
-        if df.empty:
-            logger.warning(f"No data returned for {pair}")
-            return 0
-
-        conn = get_db_connection()
-        n = _upsert_df(conn, pair, df)
-        conn.close()
-        logger.info(f"Fetched {n} rows for {pair}")
-        return n
-    except Exception as e:
-        logger.error(f"Error fetching {pair}: {e}")
-        return 0
 
 
 def fetch_all_pairs():
-    """Fetch all 27 pairs and update the ETL log."""
+    """Fetch all 27 pairs via yfinance and upsert to SQLite."""
     init_db()
-    total = 0
-    for pair in PAIRS:
-        n = fetch_pair(pair)
-        total += n
-        logger.info(f"{pair}: {n} rows")
+    try:
+        import yfinance as yf
+    except ImportError:
+        logger.warning("yfinance not available, skipping price fetch")
+        return
 
-    # Update ETL log
-    conn = get_db_connection()
-    conn.execute(
-        "INSERT OR REPLACE INTO etl_log(module, last_updated) VALUES(?, ?)",
-        ("prices", datetime.now(timezone.utc).isoformat()),
-    )
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA journal_mode=WAL")
+    success_count = 0
+    fail_count = 0
+
+    for pair in PAIRS:
+        ticker = f"{pair}=X"
+        try:
+            df = yf.download(ticker, period="max", auto_adjust=True, progress=False)
+            if df.empty:
+                logger.warning(f"No data for {pair}")
+                fail_count += 1
+                continue
+
+            # Flatten multi-index columns if present
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+
+            df = df.reset_index()
+            df["pair"] = pair
+            df["Date"] = pd.to_datetime(df["Date"]).dt.strftime("%Y-%m-%d")
+
+            # Rename columns
+            col_map = {"Date": "date", "Open": "open", "High": "high", "Low": "low", "Close": "close", "Volume": "volume"}
+            df = df.rename(columns=col_map)
+            df = df[["pair", "date", "open", "high", "low", "close", "volume"]].dropna(subset=["close"])
+
+            df.to_sql("prices", conn, if_exists="append", index=False, method="multi")
+            conn.execute(
+                "DELETE FROM prices WHERE pair = ? AND date NOT IN (SELECT date FROM prices WHERE pair = ? ORDER BY date DESC)",
+                (pair, pair),
+            )
+            logger.info(f"Fetched {len(df)} rows for {pair}")
+            success_count += 1
+        except Exception as e:
+            logger.warning(f"Failed to fetch {pair}: {e}")
+            fail_count += 1
+
     conn.commit()
     conn.close()
-    logger.info(f"fetch_all_pairs complete: {total} total rows")
-    return total
+    logger.info(f"Price fetch complete: {success_count} success, {fail_count} failed")
 
 
-def get_last_updated() -> str | None:
-    """Return ISO timestamp of last prices update."""
+def get_last_update() -> str | None:
+    """Get the most recent date in the prices table."""
     try:
-        conn = get_db_connection()
-        row = conn.execute("SELECT last_updated FROM etl_log WHERE module='prices'").fetchone()
+        conn = sqlite3.connect(DB_PATH)
+        result = conn.execute("SELECT MAX(date) FROM prices").fetchone()
         conn.close()
-        return row[0] if row else None
+        return result[0] if result else None
     except Exception:
         return None
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    fetch_all_pairs()
+def get_pair_count() -> int:
+    """Get number of distinct pairs in DB."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        result = conn.execute("SELECT COUNT(DISTINCT pair) FROM prices").fetchone()
+        conn.close()
+        return result[0] if result else 0
+    except Exception:
+        return 0
